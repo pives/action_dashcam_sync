@@ -132,10 +132,27 @@ def events(hits, gap, grow, min_peak):
     return out
 
 
-def best_offset(a_times, d_times, tol):
+def anchor_shift(spec, action_all):
+    """spec 'FILENAME_PART@MM:SS=HH:MM:SS' -> (seconds to ADD to the action-cam clock, file name).
+    Meaning: that moment in that action file is the same real moment as dashcam clock HH:MM:SS."""
+    m = re.fullmatch(r"(.+?)@(?:(\d+):)?(\d+):(\d+)=(\d+):(\d+):(\d+)", spec.strip())
+    if not m:
+        sys.exit(f"bad --anchor '{spec}'. Use FILE@MM:SS=HH:MM:SS, e.g. PRO_VID_20261127_143100@0:09=17:53:32")
+    name, h, mi, s, dh, dm, ds = m.groups()
+    at = int(h or 0) * 3600 + int(mi) * 60 + int(s)
+    hits = [(st, p) for st, d, p in action_all if name.lower() in p.name.lower()]
+    if len(hits) != 1:
+        sys.exit(f"--anchor file part '{name}' matched {len(hits)} action files; use a more specific name")
+    st, p = hits[0]
+    act = st + timedelta(seconds=at)
+    dash = act.replace(hour=int(dh), minute=int(dm), second=int(ds), microsecond=0)  # same DAY
+    return (dash - act).total_seconds(), p.name
+
+
+def best_offset(a_times, d_times, tol, max_off):
     """Offset (seconds) to ADD to action-cam times so the most events match dashcam events."""
     best, best_key = None, (0, 0.0)
-    for off in {round(d - a) for a in a_times for d in d_times}:
+    for off in {round(d - a) for a in a_times for d in d_times if abs(d - a) <= max_off}:
         matched, err, resid = 0, 0.0, []
         for a in a_times:
             m = min(d_times, key=lambda d: abs(d - (a + off)))
@@ -175,13 +192,23 @@ def main():
     ap.add_argument("--len", type=float, default=12.0, help="clip length seconds")
     ap.add_argument("--action-mtime", choices=["end", "start"], default="end")
     ap.add_argument("--dash-mtime", choices=["end", "start"], default="end")
-    ap.add_argument("--action-name-time", action="store_true", help="parse action cam filenames for time")
+    ap.add_argument("--action-name-time", action=argparse.BooleanOptionalAction, default=True,
+                    help="read action cam start time from its filename (default on; --no-action-name-time to use file dates)")
+    ap.add_argument("--anchor", action="append", default=[],
+                    help="known sync point FILE@MM:SS=HH:MM:SS (action file, time into it, dashcam clock). "
+                         "Repeat to check drift: the first sets the offset, others report their deviation")
+    ap.add_argument("--exclude", default="LRV",
+                    help="comma list of text; action files whose name contains it are skipped (default LRV proxies)")
+    ap.add_argument("--max-offset-hours", type=float, default=12.0,
+                    help="auto-sync never considers offsets larger than this")
     ap.add_argument("--shift", type=float, default=0.0, help="seconds to ADD to action cam clock to match dashcam")
     ap.add_argument("--no-clips", action="store_true")
     a = ap.parse_args()
 
     root = Path(a.root)
-    action = scan(root / a.cam, a.action_mtime, a.action_name_time)
+    action_all = scan(root / a.cam, a.action_mtime, a.action_name_time)
+    excl = [x.strip().lower() for x in a.exclude.split(",") if x.strip()]
+    action = [x for x in action_all if not any(e in x[2].name.lower() for e in excl)]
     front = scan(root / "video" / "front", a.dash_mtime, True)
     rear = scan(root / "video" / "rear", a.dash_mtime, True)
 
@@ -211,14 +238,20 @@ def main():
             a_events.append((p, t, (s + timedelta(seconds=t)).timestamp(), ratio))
 
     shift = a.shift
-    if a.auto_sync:
+    if a.anchor:
+        anchors = [anchor_shift(s, action_all) for s in a.anchor]
+        shift = anchors[0][0]
+        print(f"\nanchor 1 ({anchors[0][1]}): shift {shift:+.1f}s ({shift / 3600:+.3f} h)")
+        for i, (off, nm) in enumerate(anchors[1:], 2):
+            print(f"anchor {i} ({nm}): shift {off:+.1f}s -> differs from anchor 1 by {off - shift:+.1f}s (drift/naming check)")
+    elif a.auto_sync:
         d_times = []
         for s, d, p in front:
             for t, _ in events(cached_detect(p, model, a, cache, cache_path),
                                gap=5.0, grow=a.grow, min_peak=a.min_peak):
                 d_times.append((s + timedelta(seconds=t)).timestamp())
         print(f"\nauto-sync: {len(a_events)} action events, {len(d_times)} dashcam-front events")
-        res = best_offset([e[2] for e in a_events], d_times, a.sync_tol) if a_events and d_times else None
+        res = best_offset([e[2] for e in a_events], d_times, a.sync_tol, a.max_offset_hours * 3600) if a_events and d_times else None
         if res and res[1] >= 2:
             shift = res[0]
             print(f"auto-sync: offset {shift:+.1f}s ({shift / 3600:+.2f} h), "
